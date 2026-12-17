@@ -15,12 +15,15 @@ import joblib
 import mediapipe as mp 
 import sounddevice as sd
 
-import edge_tts
-import asyncio
 import pygame
+import wave
+from piper_tts import PiperVoice
+
+import numpy as np
 
 from vosk import Model, KaldiRecognizer
 from datetime import datetime
+from collections import deque
 
 # ==================================================
 # CONFIG
@@ -28,12 +31,14 @@ from datetime import datetime
 
 MODEL_PATH = "vosk-model-small-en-us-0.15"
 SIGN_FOLDER = "Signs"
+VOICE_MODEL_PATH = os.path.join("voices", "en_US-lessac-medium.onnx")
 
 # ==================================================
 # LOAD AI MODEL
 # ==================================================
 
-model = joblib.load("model.pkl")
+static_model = joblib.load("static_model.pkl")
+dynamic_model = joblib.load("dynamic_model.pkl")
 
 # ==================================================
 # MEDIAPIPE
@@ -45,6 +50,36 @@ mp_draw = mp.solutions.drawing_utils
 # NOTE: Do NOT create a global hands instance here.
 # Each thread (camera_loop, sign_loop) creates its own
 # local Hands instance to avoid MediaPipe thread-safety crashes.
+
+# ==================================================
+# STATIC LETTER PREPROCESSING
+# ==================================================
+
+def normalize_hand_landmarks(lmList):
+
+    wrist = lmList[0]
+    ref = lmList[12]
+
+    scale = math.sqrt(
+        (ref[0] - wrist[0])**2 +
+        (ref[1] - wrist[1])**2 +
+        (ref[2] - wrist[2])**2
+    )
+
+    if scale < 1e-6:
+        return None
+
+    normalized = []
+
+    for lm in lmList:
+
+        normalized.extend([
+            (lm[0] - wrist[0]) / scale,
+            (lm[1] - wrist[1]) / scale,
+            (lm[2] - wrist[2]) / scale
+        ])
+
+    return normalized
 
 # ==================================================
 # TTS
@@ -61,11 +96,11 @@ dictionary = [
     "yes",
     "no",
     "stop",
-    "go",
-    "come",
+    "is",
+    "my",
     "please",
     "thanks",
-    "hi",
+    "name",
     "you",
     "me"
 ]
@@ -112,29 +147,16 @@ def save_conversation(text):
         )
 
 # ==================================================
-# EDGE TTS
-# ==================================================
-
-async def generate_audio(text, filename):
-
-    communicate = edge_tts.Communicate(
-        text,
-        voice="en-US-AriaNeural"
-    )
-
-    await communicate.save(filename)
-
-# ==================================================
 # APP
 # ==================================================
 
-class EchoSignV2:
+class SignVexaV2:
 
     def __init__(self, root):
 
         self.root = root
 
-        self.root.title("SignBridge AI – Bridging Communication Between Deaf and Hearing Individuals")
+        self.root.title("VexaSign AI – Sign Language Translation System")
 
         try:
             self.root.state("zoomed")
@@ -150,6 +172,15 @@ class EchoSignV2:
         self.cap = None
 
         self.current_sign_image = None
+
+        self.latest_frame = None
+        self.annotated_frame = None
+        self.frame_lock = threading.Lock()
+
+        # Piper is loaded only when the first sign needs to be spoken.
+        # This avoids slowing down application startup.
+        self.tts_voice = None
+        self.tts_lock = threading.Lock()
 
         self.create_ui()
 
@@ -194,69 +225,55 @@ class EchoSignV2:
             text="🔴 Camera Disconnected"
         )
 
+    
     def camera_loop(self):
 
-        with mp_hands.Hands(
-            max_num_hands=1,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5
-        ) as hands:
+        while self.running_camera:
 
-            while self.running_camera:
+            if not self.cap or not self.cap.isOpened():
+                time.sleep(0.1)
+                continue
 
-                success, frame = self.cap.read()
+            success, frame = self.cap.read()
 
-                if not success:
-                    continue
+            if not success:
+                time.sleep(0.02)
+                continue
 
-                frame = cv2.flip(frame, 1)
-
-                rgb = cv2.cvtColor(
-                    frame,
-                    cv2.COLOR_BGR2RGB
+            # Share the newest frame with sign_loop and retrieve
+            # the latest frame annotated with hand landmarks.
+            with self.frame_lock:
+                self.latest_frame = frame.copy()
+                annotated = (
+                    self.annotated_frame.copy()
+                    if self.annotated_frame is not None
+                    else None
                 )
 
-                results = hands.process(rgb)
+            # Use the annotated frame when available; otherwise show
+            # the mirrored camera image while recognition starts.
+            display_frame = (
+                annotated if annotated is not None
+                else cv2.flip(frame, 1)
+            )
+            rgb = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
+            image = Image.fromarray(rgb)
+            image = image.resize((480, 480))
 
-                if results.multi_hand_landmarks:
+            # Update Tkinter widgets on the main GUI thread.
+            self.root.after(0, lambda img=image: self.update_camera(img))
 
-                    for handLms in results.multi_hand_landmarks:
+            # Limit GUI refreshes to about 25 FPS so Tkinter is not
+            # flooded with image-update callbacks.
+            time.sleep(0.04)
 
-                        mp_draw.draw_landmarks(
-                            frame,
-                            handLms,
-                            mp_hands.HAND_CONNECTIONS
-                        )
-                        lmList = [
-                           [lm.x, lm.y, lm.z]
-                           for lm in handLms.landmark
-                        ]
+    def update_camera(self, image):
 
-                rgb = cv2.cvtColor(
-                    frame,
-                    cv2.COLOR_BGR2RGB
-                )
-
-                image = Image.fromarray(rgb)
-
-                image = image.resize(
-                    (480, 480),
-                    Image.LANCZOS
-                )
-
-                photo = ImageTk.PhotoImage(image)
-
-                self.camera_label.after(
-                    0,
-                    lambda p=photo: self.update_camera(p)
-                )
-
-                time.sleep(0.033)  # ~30 fps — prevents frame queue backlog
-
-    def update_camera(self, photo):
+        photo = ImageTk.PhotoImage(image)
 
         self.camera_label.config(
-            image=photo
+            image=photo,
+            text=""
         )
 
         self.camera_label.image = photo
@@ -267,34 +284,53 @@ class EchoSignV2:
 
     def speak_text(self, text):
 
-        try:
+        if not text or not text.strip():
+            return
 
-            filename = (
-                f"Audio/{int(time.time()*1000)}.mp3"
-            )
+        filename = None
 
-            asyncio.run(
-                generate_audio(
-                    text,
-                    filename
+        # Only one Piper synthesis/playback operation runs at a time.
+        # This prevents overlapping sign outputs from fighting over the
+        # single pygame music channel. This method is called in a worker thread.
+        with self.tts_lock:
+            try:
+
+                if self.tts_voice is None:
+                    if not os.path.isfile(VOICE_MODEL_PATH):
+                        raise FileNotFoundError(
+                            f"Piper voice model not found: {VOICE_MODEL_PATH}. "
+                            "Place the .onnx voice model in the voices folder."
+                        )
+
+                    print("Loading Piper voice model...")
+                    self.tts_voice = PiperVoice.load(VOICE_MODEL_PATH)
+                    print("Piper voice model loaded successfully.")
+
+                os.makedirs("Audio", exist_ok=True)
+                filename = os.path.join(
+                    "Audio",
+                    f"piper_{time.time_ns()}.wav"
                 )
-            )
 
-            pygame.mixer.music.load(filename)
-            pygame.mixer.music.play()
+                # Piper writes locally generated speech into a WAV file.
+                with wave.open(filename, "wb") as wav_file:
+                    self.tts_voice.synthesize_wav(text, wav_file)
 
-            while pygame.mixer.music.get_busy():
-                time.sleep(0.1)
+                pygame.mixer.music.load(filename)
+                pygame.mixer.music.play()
 
-            if os.path.exists(filename):
-                os.remove(filename)
+                while pygame.mixer.music.get_busy():
+                    time.sleep(0.1)
 
-        except Exception as e:
+            except Exception as e:
+                print("Piper TTS Error:", e)
 
-            print(
-                "Edge TTS Error:",
-                e
-            )
+            finally:
+                if filename and os.path.exists(filename):
+                    try:
+                        os.remove(filename)
+                    except OSError as e:
+                        print("Could not remove temporary audio file:", e)
 
     # ==================================================
     # SIGN DETECTION
@@ -328,6 +364,7 @@ class EchoSignV2:
         self.confidence_label.config(text="—")
         self.word_label.config(text="—")
 
+    
     def sign_loop(self):
 
         current_word = ""
@@ -336,7 +373,33 @@ class EchoSignV2:
         last_seen_hand = time.time()
 
         confidence_threshold = 0.5
+        dynamic_confidence_threshold = 0.65
         space_threshold = 1.5
+
+        # Load both trained models once when detection starts
+        try:
+            static_model = joblib.load("static_model.pkl")
+            dynamic_model = joblib.load("dynamic_model.pkl")
+
+            print("Static and dynamic models loaded successfully.")
+
+        except Exception as e:
+            print("Model loading error:", e)
+            self.running_sign = False
+            self.root.after(
+                0,
+                lambda: messagebox.showerror(
+                    "Model Error",
+                    f"Could not load the trained models:\n{e}"
+                )
+            )
+            return
+
+        # Store the latest 60 hand frames for J and Z recognition
+        sequence_buffer = deque(maxlen=60)
+
+        frames_since_dynamic_check = 0
+        motion_threshold = 0.20
 
         with mp_hands.Hands(
             max_num_hands=1,
@@ -344,136 +407,265 @@ class EchoSignV2:
             min_tracking_confidence=0.5
         ) as hands:
 
-          while self.running_sign:
+            while self.running_sign:
 
-            if not self.cap:
-                time.sleep(0.1)
-                continue
+                with self.frame_lock:
+                    if self.latest_frame is None:
+                        frame = None
+                    else:
+                        frame = self.latest_frame.copy()
 
-            success, frame = self.cap.read()
+                if frame is None:
+                    time.sleep(0.02)
+                    continue
 
-            if not success:
-                continue
+                frame = cv2.flip(frame, 1)
 
-            frame = cv2.flip(frame, 1)
+                rgb = cv2.cvtColor(
+                    frame,
+                    cv2.COLOR_BGR2RGB
+                )
+                results = hands.process(rgb)
 
-            rgb = cv2.cvtColor(
-                frame,
-                cv2.COLOR_BGR2RGB
-            )
-
-            results = hands.process(rgb)
-
-            hand_detected = False
-
-            if results.multi_hand_landmarks:
-
-                hand_detected = True
-                last_seen_hand = time.time()
-
-                for handLms in results.multi_hand_landmarks:
-
-                    lmList = [
-                        [lm.x, lm.y, lm.z]
-                        for lm in handLms.landmark
-                    ]
-
-                    wrist = lmList[0]
-                    ref = lmList[12]
-
-                    scale = math.sqrt(
-                        (ref[0] - wrist[0])**2 +
-                        (ref[1] - wrist[1])**2 +
-                        (ref[2] - wrist[2])**2
+                # Draw the red hand-landmark connections on the mirrored
+                # frame. Reuse this processed frame in camera_loop so we
+                # do not run a second MediaPipe detector just for drawing.
+                if results.multi_hand_landmarks:
+                    red_landmarks = mp_draw.DrawingSpec(
+                        color=(0, 0, 255),
+                        thickness=2,
+                        circle_radius=2
+                    )
+                    red_connections = mp_draw.DrawingSpec(
+                        color=(0, 0, 255),
+                        thickness=2,
+                        circle_radius=2
                     )
 
-                    normalized = []
-
-                    for lm in lmList:
-
-                        normalized.extend([
-                            (lm[0] - wrist[0]) / scale,
-                            (lm[1] - wrist[1]) / scale,
-                            (lm[2] - wrist[2]) / scale
-                        ])
-
-                    probs = model.predict_proba(
-                        [normalized]
-                    )[0]
-
-                    confidence = max(probs)
-
-                    if confidence > confidence_threshold:
-
-                        prediction = model.predict(
-                            [normalized]
-                        )[0]
-
-                        # ── update live display ────────
-                        self.root.after(
-                            0,
-                            lambda lt=prediction, cf=confidence:
-                            self.update_live_detection(lt, cf)
+                    for detected_hand in results.multi_hand_landmarks:
+                        mp_draw.draw_landmarks(
+                            frame,
+                            detected_hand,
+                            mp_hands.HAND_CONNECTIONS,
+                            red_landmarks,
+                            red_connections
                         )
 
+                # Publish the annotated frame for the camera preview.
+                with self.frame_lock:
+                    self.annotated_frame = frame.copy()
+
+                hand_detected = False
+
+                if results.multi_hand_landmarks:
+
+                    hand_detected = True
+                    last_seen_hand = time.time()
+
+                    for handLms in results.multi_hand_landmarks:
+
+                        # Extract the 21 hand landmarks
+                        lmList = [
+                            [lm.x, lm.y, lm.z]
+                            for lm in handLms.landmark
+                        ]
+
+                        # Add this frame to the dynamic sequence
+                        sequence_buffer.append(lmList)
+                        frames_since_dynamic_check += 1
+
+                        # Prepare landmarks for the static model
+                        normalized = normalize_hand_landmarks(
+                            lmList
+                        )
+
+                        prediction = None
+                        confidence = 0.0
+                        dynamic_motion_detected = False
+
+                        # Check dynamic signs every 10 new frames
                         if (
-                            prediction != last_letter
-                            and
-                            time.time() - last_time > 0.7
+                            len(sequence_buffer) == 60
+                            and frames_since_dynamic_check >= 10
                         ):
 
-                            current_word += prediction
+                            frames_since_dynamic_check = 0
 
-                            # ── update word display ────
-                            self.root.after(
-                                0,
-                                lambda w=current_word:
-                                self.word_label.config(text=w)
+                            sequence = np.array(
+                                list(sequence_buffer),
+                                dtype=np.float32
                             )
 
-                            last_letter = prediction
+                            # Measure total wrist movement
+                            wrist_positions = sequence[:, 0, :2]
 
-                            last_time = time.time()
+                            wrist_changes = np.diff(
+                                wrist_positions,
+                                axis=0
+                            )
 
-            if not hand_detected:
+                            motion_score = np.sum(
+                                np.linalg.norm(
+                                    wrist_changes,
+                                    axis=1
+                                )
+                            )
 
-                pause_time = (
-                    time.time() - last_seen_hand
-                )
+                            if motion_score >= motion_threshold:
 
-                if (
-                    pause_time > space_threshold
-                    and
-                    current_word != ""
-                ):
+                                dynamic_motion_detected = True
 
-                    self.root.after(
-                        0,
-                        lambda w=current_word:
-                        self.add_sign_text(w)
+                                # Recreate the exact 315 training features
+                                movement = np.diff(
+                                    sequence,
+                                    axis=0
+                                )
+
+                                mean_movement = np.mean(
+                                    movement,
+                                    axis=0
+                                )
+
+                                std_movement = np.std(
+                                    movement,
+                                    axis=0
+                                )
+
+                                total_movement = np.sum(
+                                    np.abs(movement),
+                                    axis=0
+                                )
+
+                                features = np.concatenate([
+                                    sequence[0],
+                                    sequence[-1],
+                                    mean_movement,
+                                    std_movement,
+                                    total_movement
+                                ])
+
+                                dynamic_probs = (
+                                    dynamic_model.predict_proba(
+                                        [features]
+                                    )[0]
+                                )
+
+                                dynamic_confidence = max(
+                                    dynamic_probs
+                                )
+
+                                if (
+                                    dynamic_confidence
+                                    >= dynamic_confidence_threshold
+                                ):
+
+                                    prediction = (
+                                        dynamic_model.predict(
+                                            [features]
+                                        )[0]
+                                    )
+
+                                    confidence = dynamic_confidence
+
+                        # Recognize static letters when there is
+                        # no significant dynamic movement
+                        if (
+                            not dynamic_motion_detected
+                            and normalized is not None
+                        ):
+
+                            static_probs = (
+                                static_model.predict_proba(
+                                    [normalized]
+                                )[0]
+                            )
+
+                            static_confidence = max(
+                                static_probs
+                            )
+
+                            if (
+                                static_confidence
+                                >= confidence_threshold
+                            ):
+
+                                prediction = (
+                                    static_model.predict(
+                                        [normalized]
+                                    )[0]
+                                )
+
+                                confidence = static_confidence
+
+                        # Process a recognized letter
+                        if prediction is not None:
+
+                            self.root.after(
+                                0,
+                                lambda lt=prediction, cf=confidence:
+                                self.update_live_detection(lt, cf)
+                            )
+
+                            if (
+                                prediction != last_letter
+                                and time.time() - last_time > 0.7
+                            ):
+
+                                current_word += prediction
+
+                                self.root.after(
+                                    0,
+                                    lambda w=current_word:
+                                    self.word_label.config(text=w)
+                                )
+
+                                last_letter = prediction
+                                last_time = time.time()
+
+                # Handle pauses between words
+                if not hand_detected:
+
+                    sequence_buffer.clear()
+                    frames_since_dynamic_check = 0
+
+                    pause_time = (
+                        time.time() - last_seen_hand
                     )
 
-                    threading.Thread(
-                        target=self.speak_text,
-                        args=(current_word,),
-                        daemon=True
-                    ).start()
+                    if (
+                        pause_time > space_threshold
+                        and current_word != ""
+                    ):
 
-                    save_conversation(
-                        current_word
-                    )
+                        self.root.after(
+                            0,
+                            lambda w=current_word:
+                            self.add_sign_text(w)
+                        )
 
-                    current_word = ""
+                        threading.Thread(
+                            target=self.speak_text,
+                            args=(current_word,),
+                            daemon=True
+                        ).start()
 
-                    # ── clear word display after submit ─
-                    self.root.after(
-                        0,
-                        lambda: self.word_label.config(text="—")
-                    )
+                        save_conversation(current_word)
 
-                    time.sleep(0.3)
+                        current_word = ""
+                        last_letter = ""
 
-            time.sleep(0.01)
+                        self.root.after(
+                            0,
+                            lambda: self.word_label.config(text="—")
+                        )
+
+                        time.sleep(0.3)
+
+                # MediaPipe + two classifiers are CPU-intensive. Process at
+                # roughly 20 FPS instead of repeatedly processing the same
+                # latest camera frame as fast as the CPU allows.
+                time.sleep(0.05)
+
 
     def add_sign_text(self, text):
 
@@ -611,12 +803,6 @@ class EchoSignV2:
                     save_conversation(
                         final_text
                     )
-
-                    threading.Thread(
-                        target=self.speak_text,
-                        args=(final_text,),
-                        daemon=True
-                    ).start()
 
                     threading.Thread(
                         target=self.show_signs,
@@ -783,7 +969,7 @@ class EchoSignV2:
 
         tk.Label(
             header_frame,
-            text="SignBridge AI",
+            text="BridgeSign AI",
             font=("Segoe UI", 16, "bold"),
             fg=HEADER_FG,
             bg=HEADER_BG
@@ -1152,7 +1338,7 @@ class EchoSignV2:
 
 root = tk.Tk()
 
-app = EchoSignV2(root)
+app = SignVexaV2(root)
 
 root.protocol(
     "WM_DELETE_WINDOW",
