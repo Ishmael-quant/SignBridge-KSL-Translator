@@ -18,7 +18,7 @@ The idea came from visiting a school with deaf students during a competition. I 
 
 This made me think beyond communication and consider their education. How easily can deaf students access subjects such as Physics, Chemistry, Biology, and Computer Studies when specialized teachers or interpreters are unavailable?
 
-I began exploring how AI could help bridge this gap. This led to VexaSign, a system designed to translate sign language into speech and spoken language into visual signs, supporting communication and potentially improving access to education.
+I began exploring how AI could help bridge this gap. This led to VexaSign, a system designed to translate sign language into speech and spoken language into visual signs, supporting communication and potentially improving access to education.<br>
 ----------------------------------DEVELOPMENT PROCESS----------------------------------<br>
 VexaSign was developed through an iterative process involving three main stages:
 1. Sign recognition: MediaPipe extracts hand landmarks, which are processed by a machine learning model trained using collected sign-language data.
