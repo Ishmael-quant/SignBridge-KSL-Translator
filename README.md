@@ -12,13 +12,15 @@ Introducing VexaSign — an AI-powered, offline-oriented communication system th
 VexaSign uses two main components:
 - Sign recognition: MediaPipe detects hand landmarks, which a machine learning model built with scikit-learn uses to recognize gestures and translate them into text and speech.
 - Speech recognition: Vosk converts spoken language into text, which is then presented visually to support communication.
-Together, these technologies enable interaction between sign language and speech users.
+Together, these technologies enable interaction between sign language and speech users.                                                              
+
 ----------------------------------WHY I DEVELOPED THIS VEXASIGN---------------------------------------<br>
 The idea came from visiting a school with deaf students during a competition. I noticed that communication was difficult, with students relying on written notes and interpreters to interact with others.
 
 This made me think beyond communication and consider their education. How easily can deaf students access subjects such as Physics, Chemistry, Biology, and Computer Studies when specialized teachers or interpreters are unavailable?
 
 I began exploring how AI could help bridge this gap. This led to VexaSign, a system designed to translate sign language into speech and spoken language into visual signs, supporting communication and potentially improving access to education.<br>
+
 ----------------------------------DEVELOPMENT PROCESS----------------------------------<br>
 VexaSign was developed through an iterative process involving three main stages:
 1. Sign recognition: MediaPipe extracts hand landmarks, which are processed by a machine learning model trained using collected sign-language data.
@@ -27,7 +29,7 @@ VexaSign was developed through an iterative process involving three main stages:
 The result is an offline-oriented communication system designed to make interaction more accessible.
 
 
-----------------------------------FEATURES----------------------------------<br>                                                                                                                                       
+----------------------------------FEATURES----------------------------------<br>                                                             
 It has features like :                                                                                                                  
  * 1.Letter recognition                                                                                                                       
  * 2.Word formation                                                                                                                            
